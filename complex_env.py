@@ -4,32 +4,35 @@ import numpy as np
 import math
 from typing import Optional
 
+
 class RealisticDemandPricingEnv(gym.Env):
     """
     Dynamic Pricing Environment with advanced demand models:
     - Linear (original)
-    - Logit (S‑shaped, saturating)
+    - Logit (S-shaped, saturating)
     - Exponential (constant elasticity)
 
-    All models can optionally include a reference price effect (customers compare
-    the current price to a memory of past prices) and a multiplicative competitor
-    influence.
+    All models can optionally include a reference price effect and a
+    multiplicative competitor influence.
     """
     metadata = {'render_modes': ['human']}
+
+    # Hard ceiling so Poisson never receives an unreasonable lambda
+    MAX_EXPECTED_DEMAND = 5000.0
 
     def __init__(self,
                  initial_inventory: int = 200,
                  max_steps: int = 2000,
                  min_price: float = 1.0,
                  max_price: float = 50.0,
-                 base_demand: float = 100.0,          # base level / scaling factor
-                 price_sensitivity: float = 3.0,       # slope / sensitivity parameter
-                 competitor_sensitivity: float = 2.5,   # strength of competitor influence
-                 demand_model: str = 'linear',          # 'linear', 'logit', 'exponential'
-                 max_demand: Optional[float] = None,    # saturation level (for logit/exp)
-                 use_reference_price: bool = False,     # enable reference price dynamics
-                 reference_price_alpha: float = 0.3,    # smoothing factor for reference
-                 noise_model: str = 'poisson'):         # 'poisson' or 'normal'
+                 base_demand: float = 100.0,
+                 price_sensitivity: float = 3.0,
+                 competitor_sensitivity: float = 2.5,
+                 demand_model: str = 'linear',
+                 max_demand: Optional[float] = None,
+                 use_reference_price: bool = False,
+                 reference_price_alpha: float = 0.3,
+                 noise_model: str = 'poisson'):
         super().__init__()
 
         # Core parameters
@@ -52,7 +55,7 @@ class RealisticDemandPricingEnv(gym.Env):
         self.current_inventory = initial_inventory
         self.current_step = 0
         self.competitor_price = np.random.uniform(min_price, max_price)
-        self.reference_price = (min_price + max_price) / 2.0   # initial reference
+        self.reference_price = (min_price + max_price) / 2.0
 
         # Action space: continuous price
         self.action_space = spaces.Box(
@@ -62,7 +65,6 @@ class RealisticDemandPricingEnv(gym.Env):
         )
 
         # Observation space: [inventory (norm), time_left (norm), competitor_price (norm)]
-        # Reference price is *not* observed – it is a hidden state, adding realism.
         self.observation_space = spaces.Box(
             low=np.array([0.0, 0.0, 0.0]),
             high=np.array([1.0, 1.0, 1.0]),
@@ -96,44 +98,46 @@ class RealisticDemandPricingEnv(gym.Env):
         info = self._get_info()
         return observation, info
 
+    def _competitor_effect(self, price: float) -> float:
+        """Bounded competitor effect that cannot explode.
+
+        Uses a clipped exponential so the multiplier stays in a
+        reasonable range regardless of the price gap.
+        """
+        diff = self.competitor_sensitivity * (self.competitor_price - price)
+        # Clamp the exponent to [-5, 5] → multiplier in [~0.007, ~148]
+        diff_clamped = np.clip(diff, -5.0, 5.0)
+        return np.exp(diff_clamped)
+
     def _compute_expected_demand(self, price: float) -> float:
-        """Calculate expected demand before noise, based on the selected model."""
-        # 1. Seasonality factor (same as before)
+        """Calculate expected demand before noise."""
+        # 1. Seasonality
         time_factor = math.sin((self.current_step / self.max_steps) * math.pi)
         seasonality = 1.0 + 0.5 * time_factor
 
-        # 2. Competitor influence (multiplicative, always positive)
-        #    Use exp() to ensure positivity and symmetry around zero difference.
-        comp_effect = np.exp(self.competitor_sensitivity * (self.competitor_price - price))
+        # 2. Competitor influence (bounded)
+        comp_effect = self._competitor_effect(price)
 
         # 3. Price effect according to chosen model
         if self.demand_model == 'linear':
-            # Linear model (original, but we keep it for comparison)
             raw_demand = self.base_demand - self.price_sensitivity * price
-            # Competitor effect is additive in original, but we now make it multiplicative
-            # to keep it consistent across models. You can switch back to additive if desired.
             raw_demand += self.competitor_sensitivity * (self.competitor_price - price)
             expected = max(0.0, raw_demand) * seasonality
 
         elif self.demand_model == 'logit':
-            # S‑shaped demand: saturates at max_demand, inflection at reference_price
-            # price_sensitivity controls the steepness (positive = demand decreases with price)
-            if self.use_reference_price:
-                ref = self.reference_price
-            else:
-                ref = (self.min_price + self.max_price) / 2.0   # fixed reference
+            ref = self.reference_price if self.use_reference_price else (self.min_price + self.max_price) / 2.0
             logit = 1.0 / (1.0 + np.exp(self.price_sensitivity * (price - ref)))
             expected = self.max_demand * logit * comp_effect * seasonality
 
         elif self.demand_model == 'exponential':
-            # Constant elasticity: demand = max_demand * exp(-alpha * price)
             exp_factor = np.exp(-self.price_sensitivity * price)
             expected = self.max_demand * exp_factor * comp_effect * seasonality
 
         else:
             raise ValueError(f"Unknown demand_model: {self.demand_model}")
 
-        return max(0.0, expected)
+        # Hard cap to keep Poisson stable
+        return min(max(0.0, expected), self.MAX_EXPECTED_DEMAND)
 
     def compute_oracle_revenue(self, price_arms):
         best = 0
@@ -148,20 +152,24 @@ class RealisticDemandPricingEnv(gym.Env):
 
         # 1. Update competitor price (random walk)
         comp_shift = self.np_random.normal(0, 2.0)
-        self.competitor_price = np.clip(self.competitor_price + comp_shift, self.min_price, self.max_price)
+        self.competitor_price = np.clip(
+            self.competitor_price + comp_shift, self.min_price, self.max_price
+        )
 
         # 2. Update reference price (if enabled)
         if self.use_reference_price:
-            self.reference_price = (self.reference_price_alpha * price +
-                                    (1 - self.reference_price_alpha) * self.reference_price)
+            self.reference_price = (
+                self.reference_price_alpha * price +
+                (1 - self.reference_price_alpha) * self.reference_price
+            )
 
-        # 3. Compute expected demand
+        # 3. Compute expected demand (now safely capped)
         expected_demand = self._compute_expected_demand(price)
 
-        # 4. Add stochasticity (Poisson or Normal)
+        # 4. Add stochasticity
         if self.noise_model == 'poisson':
             actual_demand = self.np_random.poisson(expected_demand)
-        else:  # normal (with clipping to avoid negative)
+        else:
             std = max(1.0, 0.1 * expected_demand)
             actual_demand = max(0, int(round(self.np_random.normal(expected_demand, std))))
 
