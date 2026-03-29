@@ -4,14 +4,14 @@ from sklearn.linear_model import LinearRegression
 import gymnasium as gym
 from complex_env import RealisticDemandPricingEnv
 
-# Register the environment if not already registered
 try:
     gym.envs.registration.register(
         id='RealisticDemandPricingEnv-v0',
         entry_point='complex_env:RealisticDemandPricingEnv',
     )
 except gym.error.Error:
-    pass  # Already registered
+    pass
+
 
 # ==========================================
 # 1. Strategies
@@ -26,7 +26,7 @@ class StaticPricingAgent:
     def get_action(self, step):
         return self.best_arm_idx
 
-    def update(self, action, reward):
+    def update(self, action, reward, **kwargs):
         pass
 
     def reset(self):
@@ -35,22 +35,19 @@ class StaticPricingAgent:
 
 class RegressionPricingAgent:
     """Strategy 2: Regression-Based Pricing
-    
-    Fixes:
-    - Increased exploration phase (now a parameter, default 200)
-    - Re-fits periodically instead of once, so it can adapt to
-      non-stationarity (competitor drift, seasonality, reference price)
-    - Still uses linear regression (intentionally — it's meant to be
-      a 'traditional ML' baseline that assumes linearity)
+
+    - Explores randomly for a warm-up phase
+    - Periodically refits a linear demand model on a sliding window
+    - Still fundamentally limited: linear model for logit demand
     """
-    def __init__(self, price_arms, exploration_steps=200, refit_interval=100):
+    def __init__(self, price_arms, exploration_steps=150, refit_interval=80):
         self.price_arms = price_arms
         self.num_arms = len(price_arms)
         self.exploration_steps = exploration_steps
         self.refit_interval = refit_interval
         self.history_prices = []
         self.history_demands = []
-        self.best_arm_idx = self.num_arms // 2  # safer default than 0
+        self.best_arm_idx = self.num_arms // 2
         self.model_fitted = False
         self.steps_since_fit = 0
 
@@ -58,24 +55,23 @@ class RegressionPricingAgent:
         if step < self.exploration_steps:
             return np.random.randint(self.num_arms)
         else:
-            # Refit periodically to adapt to drift
             if not self.model_fitted or self.steps_since_fit >= self.refit_interval:
                 self.fit_model()
                 self.steps_since_fit = 0
             return self.best_arm_idx
 
-    def update(self, action, reward, demand):
-        self.history_prices.append(self.price_arms[action])
-        self.history_demands.append(demand)
+    def update(self, action, reward, demand=None, **kwargs):
+        if demand is not None:
+            self.history_prices.append(self.price_arms[action])
+            self.history_demands.append(demand)
         self.steps_since_fit += 1
 
     def fit_model(self):
-        # Use a recent window so the model tracks non-stationarity
-        window = 300
+        window = 250
         prices = np.array(self.history_prices[-window:])
         demands = np.array(self.history_demands[-window:])
 
-        if len(set(prices)) > 1:
+        if len(set(prices)) > 2:
             X = prices.reshape(-1, 1)
             y = demands
             model = LinearRegression()
@@ -100,23 +96,21 @@ class RegressionPricingAgent:
 
 
 class EpsilonGreedyAgent:
-    """Strategy 3A: Epsilon-Greedy
-    
-    Fixes:
-    - Uses decaying epsilon so it explores aggressively early
-      then exploits more over time
-    - Initialises Q-values optimistically (high) to encourage
-      early exploration of all arms
+    """Strategy 3A: Epsilon-Greedy with decaying epsilon.
+
+    - Optimistic initialisation to encourage trying all arms
+    - Decaying epsilon: aggressive exploration early, exploitation later
+    - Exponential recency-weighted average for non-stationary tracking
     """
-    def __init__(self, price_arms, epsilon_start=0.3, epsilon_end=0.05, decay_steps=500):
+    def __init__(self, price_arms, epsilon_start=0.4, epsilon_end=0.05,
+                 decay_steps=800, alpha=0.1):
         self.price_arms = price_arms
         self.num_arms = len(price_arms)
         self.epsilon_start = epsilon_start
         self.epsilon_end = epsilon_end
         self.decay_steps = decay_steps
-        # Optimistic initialisation: start Q-values high so every arm
-        # looks attractive until actually tried
-        self.q_values = np.full(self.num_arms, 5000.0)
+        self.alpha = alpha
+        self.q_values = np.full(self.num_arms, 3000.0)
         self.arm_counts = np.zeros(self.num_arms)
 
     def _current_epsilon(self, step):
@@ -130,45 +124,44 @@ class EpsilonGreedyAgent:
         else:
             return np.argmax(self.q_values)
 
-    def update(self, action, reward):
+    def update(self, action, reward, **kwargs):
         self.arm_counts[action] += 1
-        # Incremental mean update
-        self.q_values[action] += (reward - self.q_values[action]) / self.arm_counts[action]
+        self.q_values[action] += self.alpha * (reward - self.q_values[action])
 
     def reset(self):
-        self.q_values = np.full(self.num_arms, 5000.0)
+        self.q_values = np.full(self.num_arms, 3000.0)
         self.arm_counts = np.zeros(self.num_arms)
 
 
 class UCBAgent:
-    """Strategy 3B: UCB
-    
-    Fixes:
-    - c reduced from 500 to 2.0 (standard theoretical value)
-    - Optimistic initialisation for untried arms
+    """Strategy 3B: UCB with non-stationary adaptation.
+
+    - Exponential recency-weighted average for Q-values
+    - Exploration bonus scaled by reward magnitude
     """
-    def __init__(self, price_arms, c=2.0):
+    def __init__(self, price_arms, c=2.0, alpha=0.1):
         self.price_arms = price_arms
         self.num_arms = len(price_arms)
         self.c = c
+        self.alpha = alpha
         self.q_values = np.zeros(self.num_arms)
         self.arm_counts = np.zeros(self.num_arms)
 
     def get_action(self, step):
-        # Force-try each arm once first
         for i in range(self.num_arms):
             if self.arm_counts[i] == 0:
                 return i
 
         total = np.sum(self.arm_counts)
-        ucb_values = self.q_values + self.c * np.sqrt(
-            (2 * np.log(total)) / self.arm_counts
+        reward_scale = max(np.max(self.q_values), 1.0)
+        ucb_values = self.q_values + self.c * reward_scale * np.sqrt(
+            np.log(total) / self.arm_counts
         )
         return np.argmax(ucb_values)
 
-    def update(self, action, reward):
+    def update(self, action, reward, **kwargs):
         self.arm_counts[action] += 1
-        self.q_values[action] += (reward - self.q_values[action]) / self.arm_counts[action]
+        self.q_values[action] += self.alpha * (reward - self.q_values[action])
 
     def reset(self):
         self.q_values = np.zeros(self.num_arms)
@@ -176,31 +169,33 @@ class UCBAgent:
 
 
 # ==========================================
-# 2. Simulation Runner (Episodic)
+# 2. Simulation Runner
 # ==========================================
 def run_simulation(agent_class, kwargs, num_episodes=50, is_regression=False):
     env = gym.make('RealisticDemandPricingEnv-v0')
-    env = env.unwrapped          # access attributes directly
+    env = env.unwrapped
     env.demand_model = 'logit'
     env.use_reference_price = True
 
-    # Discretize the action space for the baselines
     min_p, max_p = env.action_space.low[0], env.action_space.high[0]
-    num_arms = 10
+    num_arms = 15
     price_arms = np.linspace(min_p, max_p, num_arms)
 
     agent = agent_class(price_arms, **kwargs)
 
     global_step = 0
-    total_revenues = []       # Revenue per episode
-    arm_pulls = np.zeros(num_arms)
     step_rewards = []
     regrets = []
+    arm_pulls = np.zeros(num_arms)
+    total_revenues = []
+    ep_lengths = []
+    ep_revenues_per_step = []
 
     for ep in range(num_episodes):
         obs, info = env.reset()
         done = False
         ep_revenue = 0
+        ep_steps = 0
 
         while not done:
             action_idx = agent.get_action(global_step)
@@ -210,12 +205,14 @@ def run_simulation(agent_class, kwargs, num_episodes=50, is_regression=False):
             obs, reward, terminated, truncated, info = env.step(np.array([price]))
             done = terminated or truncated
 
+            # Unified update call — regression agent uses demand kwarg
             if is_regression:
-                agent.update(action_idx, reward, info["actual_demand"])
+                agent.update(action_idx, reward, demand=info["actual_demand"])
             else:
                 agent.update(action_idx, reward)
 
             ep_revenue += reward
+            ep_steps += 1
             step_rewards.append(reward)
 
             optimal = env.compute_oracle_revenue(price_arms)
@@ -224,82 +221,134 @@ def run_simulation(agent_class, kwargs, num_episodes=50, is_regression=False):
             global_step += 1
 
         total_revenues.append(ep_revenue)
+        ep_lengths.append(ep_steps)
+        ep_revenues_per_step.append(ep_revenue / max(ep_steps, 1))
 
-    return step_rewards, regrets, arm_pulls, total_revenues, price_arms
+    # Return everything as a dict for clarity
+    return {
+        "step_rewards": step_rewards,
+        "regrets": regrets,
+        "arm_pulls": arm_pulls,
+        "total_revenues": total_revenues,
+        "price_arms": price_arms,
+        "ep_lengths": ep_lengths,
+        "ep_revenues_per_step": ep_revenues_per_step,
+    }
 
 
 def main():
-    num_episodes = 50  # More episodes → more steps for bandits to converge
+    num_episodes = 50
 
-    print("Running simulations on RealisticDemandPricingEnv...")
+    print("Running simulations on RealisticDemandPricingEnv (v3)...")
 
-    results = {
-        "Static (Middle Arm)": run_simulation(
-            StaticPricingAgent, {}, num_episodes
-        ),
-        "Regression (Periodic Refit)": run_simulation(
-            RegressionPricingAgent,
-            {"exploration_steps": 200, "refit_interval": 100},
-            num_episodes,
-            is_regression=True,
-        ),
-        "Epsilon-Greedy (Decaying)": run_simulation(
-            EpsilonGreedyAgent,
-            {"epsilon_start": 0.3, "epsilon_end": 0.05, "decay_steps": 500},
-            num_episodes,
-        ),
-        "UCB (c=2.0)": run_simulation(
-            UCBAgent, {"c": 2.0}, num_episodes
-        ),
-    }
+    results = {}
+    results["Static (Middle Arm)"] = run_simulation(
+        StaticPricingAgent, {}, num_episodes
+    )
+    results["Regression (Periodic Refit)"] = run_simulation(
+        RegressionPricingAgent,
+        {"exploration_steps": 150, "refit_interval": 80},
+        num_episodes,
+        is_regression=True,
+    )
+    results["Epsilon-Greedy (Decaying)"] = run_simulation(
+        EpsilonGreedyAgent,
+        {"epsilon_start": 0.4, "epsilon_end": 0.05, "decay_steps": 800, "alpha": 0.1},
+        num_episodes,
+    )
+    results["UCB (c=2.0)"] = run_simulation(
+        UCBAgent, {"c": 2.0, "alpha": 0.1}, num_episodes
+    )
 
     # ==========================================
-    # 3. Plotting
+    # 3. Plotting — one figure per chart
     # ==========================================
-    fig, axs = plt.subplots(2, 2, figsize=(15, 12))
+    price_arms = list(results.values())[0]["price_arms"]
 
     # 1. Episode Total Revenue
-    for name, (_, _, _, ep_revenues, _) in results.items():
-        axs[0, 0].plot(ep_revenues, label=name, marker='o', markersize=3)
-    axs[0, 0].set_title("Total Revenue per Episode")
-    axs[0, 0].set_xlabel("Episode")
-    axs[0, 0].set_ylabel("Revenue")
-    axs[0, 0].legend()
+    fig1, ax1 = plt.subplots(figsize=(10, 6))
+    for name, r in results.items():
+        ax1.plot(r["total_revenues"], label=name, marker='o', markersize=3)
+    ax1.set_title("Total Revenue per Episode")
+    ax1.set_xlabel("Episode")
+    ax1.set_ylabel("Revenue")
+    ax1.legend()
+    fig1.tight_layout()
+    fig1.savefig("plot1_episode_revenue.png", dpi=150)
+    plt.close(fig1)
 
     # 2. Cumulative Revenue over Steps
-    for name, (step_rewards, _, _, _, _) in results.items():
-        axs[0, 1].plot(np.cumsum(step_rewards), label=name)
-    axs[0, 1].set_title("Cumulative Revenue across all Steps")
-    axs[0, 1].set_xlabel("Total Time Steps")
-    axs[0, 1].set_ylabel("Total Revenue")
-    axs[0, 1].legend()
+    fig2, ax2 = plt.subplots(figsize=(10, 6))
+    for name, r in results.items():
+        ax2.plot(np.cumsum(r["step_rewards"]), label=name)
+    ax2.set_title("Cumulative Revenue across all Steps")
+    ax2.set_xlabel("Total Time Steps")
+    ax2.set_ylabel("Total Revenue")
+    ax2.legend()
+    fig2.tight_layout()
+    fig2.savefig("plot2_cumulative_revenue.png", dpi=150)
+    plt.close(fig2)
 
     # 3. Cumulative Regret over Steps
-    for name, (_, regrets, _, _, _) in results.items():
-        axs[1, 0].plot(np.cumsum(regrets), label=name)
-    axs[1, 0].set_title("Cumulative Regret (vs Oracle)")
-    axs[1, 0].set_xlabel("Total Time Steps")
-    axs[1, 0].set_ylabel("Cumulative Regret")
-    axs[1, 0].legend()
+    fig3, ax3 = plt.subplots(figsize=(10, 6))
+    for name, r in results.items():
+        ax3.plot(np.cumsum(r["regrets"]), label=name)
+    ax3.set_title("Cumulative Regret (vs Oracle)")
+    ax3.set_xlabel("Total Time Steps")
+    ax3.set_ylabel("Cumulative Regret")
+    ax3.legend()
+    fig3.tight_layout()
+    fig3.savefig("plot3_cumulative_regret.png", dpi=150)
+    plt.close(fig3)
 
     # 4. Price Selection Frequency
-    bar_width = 0.2
-    price_arms = list(results.values())[0][4]
+    fig4, ax4 = plt.subplots(figsize=(10, 6))
+    bar_width = 0.18
     x = np.arange(len(price_arms))
+    for i, (name, r) in enumerate(results.items()):
+        ax4.bar(x + i * bar_width, r["arm_pulls"], width=bar_width, label=name)
+    ax4.set_title("Price Selection Frequency")
+    ax4.set_xlabel("Price Arm")
+    ax4.set_ylabel("Selection Count")
+    ax4.set_xticks(x + bar_width * 1.5)
+    ax4.set_xticklabels([f"${p:.0f}" for p in price_arms], rotation=45)
+    ax4.legend()
+    fig4.tight_layout()
+    fig4.savefig("plot4_price_frequency.png", dpi=150)
+    plt.close(fig4)
 
-    for i, (name, (_, _, arm_pulls, _, _)) in enumerate(results.items()):
-        axs[1, 1].bar(x + i * bar_width, arm_pulls, width=bar_width, label=name)
+    # 5. Revenue per Step (daily efficiency)
+    fig5, ax5 = plt.subplots(figsize=(10, 6))
+    for name, r in results.items():
+        ax5.plot(r["ep_revenues_per_step"], label=name, marker='o', markersize=3)
+    ax5.set_title("Revenue per Step (Daily Efficiency)")
+    ax5.set_xlabel("Episode")
+    ax5.set_ylabel("Revenue / Step")
+    ax5.legend()
+    fig5.tight_layout()
+    fig5.savefig("plot5_revenue_per_step.png", dpi=150)
+    plt.close(fig5)
 
-    axs[1, 1].set_title("Price Selection Frequency")
-    axs[1, 1].set_xlabel("Price Arm")
-    axs[1, 1].set_ylabel("Selection Count")
-    axs[1, 1].set_xticks(x + bar_width * 1.5)
-    axs[1, 1].set_xticklabels([f"${p:.0f}" for p in price_arms], rotation=45)
-    axs[1, 1].legend()
+    # 6. Episode Length (inventory turnover speed)
+    fig6, ax6 = plt.subplots(figsize=(10, 6))
+    for name, r in results.items():
+        ax6.plot(r["ep_lengths"], label=name, marker='s', markersize=3)
+    ax6.set_title("Episode Length (Inventory Turnover Speed)")
+    ax6.set_xlabel("Episode")
+    ax6.set_ylabel("Steps to Finish")
+    ax6.axhline(y=200, color='gray', linestyle='--', alpha=0.5, label='Max steps (timeout)')
+    ax6.legend()
+    fig6.tight_layout()
+    fig6.savefig("plot6_episode_length.png", dpi=150)
+    plt.close(fig6)
 
-    plt.tight_layout()
-    plt.savefig("baselines_complex_results.png", dpi=150)
-    print("Saved simulation plot to 'baselines_complex_results.png'")
+    print("Saved 6 plots:")
+    print("  plot1_episode_revenue.png")
+    print("  plot2_cumulative_revenue.png")
+    print("  plot3_cumulative_regret.png")
+    print("  plot4_price_frequency.png")
+    print("  plot5_revenue_per_step.png")
+    print("  plot6_episode_length.png")
 
 
 if __name__ == "__main__":
