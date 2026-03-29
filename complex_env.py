@@ -35,13 +35,15 @@ class RealisticDemandPricingEnv(gym.Env):
                  max_demand: Optional[float] = None,
                  use_reference_price: bool = False,
                  reference_price_alpha: float = 0.05,
-                 noise_model: str = 'poisson'):
+                 noise_model: str = 'poisson',
+                 holding_cost_per_unit: float = 0.5):
         super().__init__()
 
         self.initial_inventory = initial_inventory
         self.max_steps = max_steps
         self.min_price = min_price
         self.max_price = max_price
+        self.holding_cost_per_unit = holding_cost_per_unit
         self.base_demand = base_demand
         self.price_sensitivity = price_sensitivity
         self.competitor_sensitivity = competitor_sensitivity
@@ -134,11 +136,15 @@ class RealisticDemandPricingEnv(gym.Env):
         return min(max(0.0, expected), self.MAX_EXPECTED_DEMAND)
 
     def compute_oracle_revenue(self, price_arms):
-        best = 0
+        """Best single-step net reward (revenue - holding cost) across arms."""
+        best = -float('inf')
         for p in price_arms:
             demand = self._compute_expected_demand(p)
-            revenue = p * demand
-            best = max(best, revenue)
+            sales = min(demand, self.current_inventory)
+            revenue = p * sales
+            remaining = self.current_inventory - sales
+            net = revenue - self.holding_cost_per_unit * remaining
+            best = max(best, net)
         return best
 
     def step(self, action):
@@ -172,8 +178,10 @@ class RealisticDemandPricingEnv(gym.Env):
         self.current_inventory -= sales
         self.current_step += 1
 
-        # 6. Reward = revenue
-        reward = sales * price
+        # 6. Reward = revenue minus holding cost for unsold inventory
+        revenue = sales * price
+        holding_penalty = self.holding_cost_per_unit * self.current_inventory
+        reward = revenue - holding_penalty
 
         # 7. Termination
         terminated = self.current_inventory <= 0
@@ -185,7 +193,9 @@ class RealisticDemandPricingEnv(gym.Env):
             "actual_demand": actual_demand,
             "sales": sales,
             "price": price,
-            "revenue": reward,
+            "revenue": revenue,
+            "holding_penalty": holding_penalty,
+            "net_reward": reward,
             "expected_demand": expected_demand
         })
 
