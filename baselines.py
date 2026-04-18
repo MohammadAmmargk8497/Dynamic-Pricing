@@ -261,88 +261,134 @@ def main():
     )
 
     # ==========================================
-    # 3. Plotting — one figure per chart
+    # 3. Plotting — beautified
     # ==========================================
     price_arms = list(results.values())[0]["price_arms"]
 
-    # 1. Episode Total Revenue
-    fig1, ax1 = plt.subplots(figsize=(10, 6))
+    # Color palette
+    colors = {
+        "Static (Middle Arm)": "#3498db",
+        "Regression (Periodic Refit)": "#e67e22",
+        "Epsilon-Greedy (Decaying)": "#2ecc71",
+        "UCB (c=2.0)": "#e74c3c",
+    }
+    alphas_fill = 0.15
+
+    plt.rcParams.update({
+        'figure.facecolor': 'white',
+        'axes.facecolor': '#fafafa',
+        'axes.grid': True,
+        'grid.alpha': 0.3,
+        'grid.linestyle': '--',
+        'font.size': 12,
+        'axes.titlesize': 16,
+        'axes.titleweight': 'bold',
+        'axes.labelsize': 13,
+    })
+
+    # 1. Episode Total Revenue (shaded area)
+    fig1, ax1 = plt.subplots(figsize=(11, 6))
     for name, r in results.items():
-        ax1.plot(r["total_revenues"], label=name, marker='o', markersize=3)
+        y = r["total_revenues"]
+        x = range(len(y))
+        ax1.plot(x, y, label=name, color=colors[name], linewidth=2, marker='o', markersize=3)
+        ax1.fill_between(x, 0, y, color=colors[name], alpha=alphas_fill)
+    ax1.axhline(y=0, color='black', linewidth=0.8, linestyle='-')
     ax1.set_title("Total Revenue per Episode")
     ax1.set_xlabel("Episode")
-    ax1.set_ylabel("Revenue")
-    ax1.legend()
+    ax1.set_ylabel("Revenue ($)")
+    ax1.legend(framealpha=0.9, loc='lower left')
     fig1.tight_layout()
     fig1.savefig("plot1_episode_revenue.png", dpi=150)
     plt.close(fig1)
 
-    # 2. Cumulative Revenue over Steps
-    fig2, ax2 = plt.subplots(figsize=(10, 6))
+    # 2. Cumulative Revenue over Steps (log-symlog scale for negative values)
+    fig2, ax2 = plt.subplots(figsize=(11, 6))
     for name, r in results.items():
-        ax2.plot(np.cumsum(r["step_rewards"]), label=name)
+        y = np.cumsum(r["step_rewards"])
+        x = range(len(y))
+        ax2.plot(x, y, label=name, color=colors[name], linewidth=2)
+        ax2.fill_between(x, 0, y, color=colors[name], alpha=alphas_fill)
+    ax2.set_yscale('symlog', linthresh=1e4)
+    ax2.axhline(y=0, color='black', linewidth=0.8, linestyle='-')
     ax2.set_title("Cumulative Revenue across all Steps")
     ax2.set_xlabel("Total Time Steps")
-    ax2.set_ylabel("Total Revenue")
-    ax2.legend()
+    ax2.set_ylabel("Total Revenue ($) — symlog scale")
+    ax2.legend(framealpha=0.9)
     fig2.tight_layout()
     fig2.savefig("plot2_cumulative_revenue.png", dpi=150)
     plt.close(fig2)
 
-    # 3. Cumulative Regret over Steps
-    fig3, ax3 = plt.subplots(figsize=(10, 6))
+    # 3. Cumulative Regret over Steps (log y-axis)
+    fig3, ax3 = plt.subplots(figsize=(11, 6))
     for name, r in results.items():
-        ax3.plot(np.cumsum(r["regrets"]), label=name)
+        y = np.cumsum(r["regrets"])
+        x = range(len(y))
+        ax3.plot(x, y, label=name, color=colors[name], linewidth=2)
+        ax3.fill_between(x, 0, y, color=colors[name], alpha=alphas_fill)
+    ax3.set_yscale('symlog', linthresh=1e4)
     ax3.set_title("Cumulative Regret (vs Oracle)")
     ax3.set_xlabel("Total Time Steps")
-    ax3.set_ylabel("Cumulative Regret")
-    ax3.legend()
+    ax3.set_ylabel("Cumulative Regret — symlog scale")
+    ax3.legend(framealpha=0.9)
     fig3.tight_layout()
     fig3.savefig("plot3_cumulative_regret.png", dpi=150)
     plt.close(fig3)
 
-    # 4. Price Selection Frequency
-    fig4, ax4 = plt.subplots(figsize=(10, 6))
+    # 4. Price Selection Frequency (log y-axis)
+    fig4, ax4 = plt.subplots(figsize=(11, 6))
     bar_width = 0.18
     x = np.arange(len(price_arms))
     for i, (name, r) in enumerate(results.items()):
-        ax4.bar(x + i * bar_width, r["arm_pulls"], width=bar_width, label=name)
+        pulls = r["arm_pulls"]
+        # Replace 0 with NaN so log scale doesn't choke
+        pulls_plot = np.where(pulls > 0, pulls, np.nan)
+        ax4.bar(x + i * bar_width, pulls_plot, width=bar_width,
+                label=name, color=colors[name], edgecolor='white', linewidth=0.5)
+    ax4.set_yscale('log')
     ax4.set_title("Price Selection Frequency")
     ax4.set_xlabel("Price Arm")
-    ax4.set_ylabel("Selection Count")
+    ax4.set_ylabel("Selection Count — log scale")
     ax4.set_xticks(x + bar_width * 1.5)
     ax4.set_xticklabels([f"${p:.0f}" for p in price_arms], rotation=45)
-    ax4.legend()
+    ax4.legend(framealpha=0.9)
     fig4.tight_layout()
     fig4.savefig("plot4_price_frequency.png", dpi=150)
     plt.close(fig4)
 
-    # 5. Revenue per Step (daily efficiency)
-    fig5, ax5 = plt.subplots(figsize=(10, 6))
+    # 5. Revenue per Step (shaded area)
+    fig5, ax5 = plt.subplots(figsize=(11, 6))
     for name, r in results.items():
-        ax5.plot(r["ep_revenues_per_step"], label=name, marker='o', markersize=3)
+        y = r["ep_revenues_per_step"]
+        x = range(len(y))
+        ax5.plot(x, y, label=name, color=colors[name], linewidth=2, marker='o', markersize=3)
+        ax5.fill_between(x, 0, y, color=colors[name], alpha=alphas_fill)
+    ax5.axhline(y=0, color='black', linewidth=0.8, linestyle='-')
     ax5.set_title("Revenue per Step (Daily Efficiency)")
     ax5.set_xlabel("Episode")
-    ax5.set_ylabel("Revenue / Step")
-    ax5.legend()
+    ax5.set_ylabel("Revenue / Step ($)")
+    ax5.legend(framealpha=0.9)
     fig5.tight_layout()
     fig5.savefig("plot5_revenue_per_step.png", dpi=150)
     plt.close(fig5)
 
-    # 6. Episode Length (inventory turnover speed)
-    fig6, ax6 = plt.subplots(figsize=(10, 6))
+    # 6. Episode Length (shaded area)
+    fig6, ax6 = plt.subplots(figsize=(11, 6))
     for name, r in results.items():
-        ax6.plot(r["ep_lengths"], label=name, marker='s', markersize=3)
+        y = r["ep_lengths"]
+        x = range(len(y))
+        ax6.plot(x, y, label=name, color=colors[name], linewidth=2, marker='s', markersize=3)
+        ax6.fill_between(x, 0, y, color=colors[name], alpha=alphas_fill)
+    ax6.axhline(y=200, color='gray', linewidth=1.5, linestyle='--', alpha=0.7, label='Max steps (timeout)')
     ax6.set_title("Episode Length (Inventory Turnover Speed)")
     ax6.set_xlabel("Episode")
     ax6.set_ylabel("Steps to Finish")
-    ax6.axhline(y=200, color='gray', linestyle='--', alpha=0.5, label='Max steps (timeout)')
-    ax6.legend()
+    ax6.legend(framealpha=0.9)
     fig6.tight_layout()
     fig6.savefig("plot6_episode_length.png", dpi=150)
     plt.close(fig6)
 
-    print("Saved 6 plots:")
+    print("Saved 6 beautified plots:")
     print("  plot1_episode_revenue.png")
     print("  plot2_cumulative_revenue.png")
     print("  plot3_cumulative_regret.png")
